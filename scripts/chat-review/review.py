@@ -695,6 +695,22 @@ def collect_planners(todo, img_root, ws, we, deadline):
     return [done[p["vxId"]] for p in todo]
 
 
+def pending_planners(report_day):
+    if TEST_VXID or FORCE:
+        raise ValueError("按回执补发不能指定测试收件人或强制发送")
+    resp = requests.post(f"{BASE_URL}/chatReview/pendingAnalysis", data={"token": TOKEN, "day": report_day}, timeout=30)
+    resp.raise_for_status()
+    body = resp.json()
+    ids = body.get("pending")
+    if body.get("code") != 0 or not isinstance(ids, list) or not all(isinstance(v, str) and v for v in ids):
+        raise RuntimeError("后台没有返回可核验的补发名单")
+    if ONLY and not set(ONLY).issubset(ids):
+        raise ValueError("指定人员不在分析失败名单中")
+    if not ids and body.get("status") != "ok":
+        raise RuntimeError("没有待补分析人员，但当日发送回执未全部成功")
+    return set(ONLY or ids)
+
+
 def main():
     if MODE == "ping":
         ping()
@@ -704,13 +720,19 @@ def main():
         sys.exit(1)
 
     report_day = WINDOW_END[:10] if WINDOW_END else datetime.datetime.now(BJ).date().isoformat()
+    selected = set(ONLY)
+    if MODE == "resume":
+        selected = pending_planners(report_day)
+        if not selected:
+            log("复盘已全部完成，无需补发")
+            return
     ok, why = workday_status(report_day)
     if not ok and not WINDOW_END and not FORCE:
         log(f"{report_day} {why}, 不出复盘(挪到节后第一个工作日一起出)")
         return
     now = datetime.datetime.now(BJ)
     budget = 47 * 60
-    if not WINDOW_END and now.hour == 12:
+    if MODE != "resume" and not WINDOW_END and now.hour == 12:
         budget = min(budget, max(0, (now.replace(minute=50, second=0, microsecond=0) - now).total_seconds()))
     deadline = time.monotonic() + budget
     days = window_days(report_day)
@@ -736,7 +758,7 @@ def main():
     results, team_input, usages, failed = [], [], [], []
     todo = []
     for p in planners:
-        if ONLY and p["vxId"] not in ONLY:
+        if selected and p["vxId"] not in selected:
             continue
         drop_broadcast_only(p)
         trim_to_fit(p)
@@ -749,6 +771,8 @@ def main():
             continue
         todo.append(p)
 
+    if MODE == "resume" and {p["vxId"] for p in todo} != selected:
+        raise RuntimeError("本次导出与待补分析名单不符，请核对当日报告")
     with tempfile.TemporaryDirectory(prefix="chatimg-") as img_root:
         done = collect_planners(todo, img_root, ws, we, deadline)
 
@@ -777,7 +801,7 @@ def main():
     # 崔伟 9-21: 他只要一条「所有人完整复盘链接」, 不要团队汇总 → 不再调团队汇总
     team_push = ""
 
-    payload = {"windowStart": ws, "windowEnd": we, "testVxId": TEST_VXID,
+    payload = {"reportDay": report_day, "resume": MODE == "resume", "windowStart": ws, "windowEnd": we, "testVxId": TEST_VXID,
                "planners": results, "failedPlanners": failed,
                "team": {"push": name_unarchived(team_push)}}
     if os.environ.get("GITHUB_REPOSITORY") and os.environ.get("GITHUB_RUN_ID"):
@@ -793,6 +817,13 @@ def main():
     tot_out = sum(x.get("completion_tokens", 0) for x in usages)
     tot_rt = sum((x.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) for x in usages)
     log(f"本次用量: in={tot_in}(缓存命中 {tot_hit}) out={tot_out}(含思考 {tot_rt}), {len(results)} 位（deepseek-flash 按量付费）")
+    # 后台已保存这次回执后才允许进入补发步骤。补发步骤再从后台读取名单。
+    if (MODE == "run" and failed and not TEST_VXID and not FORCE and body.get("canResume") is True
+            and os.environ.get("ENABLE_ANALYSIS_RECOVERY") == "true" and os.environ.get("GITHUB_OUTPUT")):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"resume_day={datetime.date.fromisoformat(report_day).isoformat()}\n")
+        log("本批回执已保存，将单独补跑分析失败的人员")
+        return
     # 后台旧版本可能仍返回 code=0；脚本也独立检查人数，避免把部分成功报成整次成功。
     if failed or body.get("code") != 0 or body.get("sent") != len(results):
         log("复盘任务失败: 存在分析、回传或发送失败，请检查上述结果（不自动补跑）")

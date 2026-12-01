@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'run=正式 / ping=只测 DeepSeek key 通不通'
+        description: 'run=正式 / resume=仅补当日回执中的分析失败人员 / ping=测试连通性'
         required: false
         default: 'run'
       test_vxid:
@@ -46,7 +46,7 @@ concurrency:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 125
     steps:
       - uses: actions/checkout@v4
 
@@ -59,16 +59,30 @@ jobs:
           pip install -q requests pillow
 
       - name: Review
+        id: first_review
+        timeout-minutes: 54
         working-directory: scripts/chat-review
         env:
           # 2026-10-11 起走 DeepSeek API(和财经日报/选题池同一个 key, 按量付费)
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           CHAT_REVIEW_TOKEN: ${{ secrets.CHAT_REVIEW_TOKEN }}
+          ENABLE_ANALYSIS_RECOVERY: "true"
           MODE: ${{ inputs.mode || 'run' }}
           TEST_VXID: ${{ inputs.test_vxid }}
           ONLY: ${{ inputs.only }}
           WINDOW_END: ${{ inputs.end }}
           FORCE: ${{ inputs.force }}
+        run: python -u review.py
+
+      - name: 按后台回执补发一次
+        if: steps.first_review.outputs.resume_day != ''
+        timeout-minutes: 54
+        working-directory: scripts/chat-review
+        env:
+          MODE: resume
+          WINDOW_END: ${{ steps.first_review.outputs.resume_day }}
+          CHAT_REVIEW_TOKEN: ${{ secrets.CHAT_REVIEW_TOKEN }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: python -u review.py
 
       # 9-30 崔伟: 没回提醒里规划师点了「这条不用回」的, AI 抽查哪些点错了(其实该回), 只发崔伟异常的, 都正常不发。

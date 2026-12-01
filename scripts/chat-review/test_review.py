@@ -107,6 +107,24 @@ class ReviewRunTest(unittest.TestCase):
             ping.assert_called_once_with()
 
 
+class ResumeTest(unittest.TestCase):
+    def test_resume_requires_confirmed_failed_ids(self):
+        resp = Mock()
+        resp.json.return_value = {"code": 0, "pending": ["slow"], "status": "partial"}
+        with patch.multiple(review, TEST_VXID="", FORCE=False, ONLY=[]), patch.object(review.requests, "post", return_value=resp):
+            self.assertEqual({"slow"}, review.pending_planners("2026-12-01"))
+            with patch.object(review, "ONLY", ["sent"]), self.assertRaises(ValueError):
+                review.pending_planners("2026-12-01")
+            resp.json.return_value = {"code": 403}
+            with self.assertRaises(RuntimeError):
+                review.pending_planners("2026-12-01")
+            resp.json.return_value = {"code": 0, "pending": [], "status": "partial"}
+            with self.assertRaises(RuntimeError):
+                review.pending_planners("2026-12-01")
+            resp.json.return_value = {"code": 0, "pending": [], "status": "ok"}
+            self.assertEqual(set(), review.pending_planners("2026-12-01"))
+
+
 class DeepSeekResponseTest(unittest.TestCase):
     def test_missing_choices_retries_without_logging_raw_response(self):
         resp = Mock()
