@@ -8,6 +8,7 @@ import socket; socket.setdefaulttimeout(20)
 import signal, json, time, sys
 import akshare as ak
 import pandas as pd
+import requests
 from datetime import datetime, timezone, timedelta
 
 OUT = f"{BASE}/data.json"
@@ -49,9 +50,24 @@ def gpick(name):
 idx_now = {k: gpick(n) for k, n in {"DJI":"道琼斯","GSPC":"标普500","IXIC":"纳斯达克"}.items()}
 dxy_now = gpick("美元指数")
 
+# 东财全球行情在海外 runner 偶尔返回空响应，用同一美元指数的日线补齐。
+if dxy_now[0] is None:
+    def dxy_daily():
+        resp = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/DX-Y.NYB",
+                            params={"range": "5d", "interval": "1d"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        resp.raise_for_status()
+        chart = resp.json()["chart"]["result"][0]
+        if chart["meta"]["symbol"] != "DX-Y.NYB":
+            raise ValueError("美元指数代码不符")
+        prices = [v for v in chart["indicators"]["quote"][0]["close"] if v is not None and v > 0]
+        previous, latest = prices[-2:]
+        return latest, (latest / previous - 1) * 100
+    dxy_now = retry("美元指数日线", dxy_daily, tries=2) or (None, None)
+
 # ---- 2. 指数 YTD(新浪历史) ----
 SINA_IDX = {"DJI":".DJI", "GSPC":".INX", "IXIC":".IXIC"}
 out["indices"] = {}
+us_close_date = None
 for k, sym in SINA_IDX.items():
     df = retry(f"index_us_daily_sina {sym}", lambda s=sym: ak.index_us_daily_sina(symbol=s))
     cur, day = idx_now[k]
@@ -59,6 +75,8 @@ for k, sym in SINA_IDX.items():
     if df is not None and len(df):
         m = series_metrics(df["date"], df["close"])
         if m:
+            if k == "GSPC":
+                us_close_date = m["cur_d"]
             ytd = m["ytd_pct"]
             if cur is None: cur, day = m["cur"], m["day_pct"]
     out["indices"][k] = dict(cur=cur, day_pct=day, ytd_pct=ytd)
@@ -218,11 +236,8 @@ cn_rates.append(dict(lab="大行3年期定存(挂牌)", val="1.50", unit="%", no
 cn_rates.append(dict(lab="分红险预定利率上限", val="2.00", unit="%", note="监管口径·后台维护", cls="down"))
 out["cn_rates_real"] = cn_rates
 
-# 数据日期
-out["data_date"] = out["indices"]["GSPC"]["cur"] and (
-    out["cn_bond"].get("asof") or datetime.now(timezone.utc).strftime("%Y-%m-%d"))
-if not isinstance(out["data_date"], str):
-    out["data_date"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+# 卡片的行情日期取标普日线的最后一个交易日。
+out["data_date"] = us_close_date or "日期待确认"
 
 json.dump(out, open(OUT, "w"), ensure_ascii=False, indent=2)
 print("\n已写", OUT)
