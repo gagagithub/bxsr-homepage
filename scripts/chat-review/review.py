@@ -29,7 +29,7 @@ import re
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing
 
 import requests
 
@@ -644,6 +644,57 @@ def ping():
     log(f"ping ok, model={MODEL}, 回复长度={len(text)}, {usage_line(u)}")
 
 
+def analyze_planner(job):
+    p, img_root, ws, we = job
+    t0 = time.time()
+    try:
+        img_dir, n_img = fetch_images(p, img_root)
+        p["imgCount"] = n_img
+        images = [os.path.join(img_dir, f"{i}.jpg") for i in range(1, n_img + 1)] or None
+        log(f"{p['vxId']}: 图片准备完成 {n_img} 张，开始分析")
+        for attempt in (0, 1):
+            try:
+                r, u = call_deepseek(SYSTEM_PROMPT, build_user_prompt(p, ws, we, n_img),
+                                     schema=PLANNER_SCHEMA, images=images)
+                return p, r, u, time.time() - t0
+            except Exception as e:
+                # 兜底: 万一整份超上下文, 再丢掉一半材料重试一次
+                if attempt == 0 and p["customers"] and re.search(r"上下文|context|too long|maximum", str(e), re.I):
+                    trim_to_fit(p, 120_000)
+                    p["msgCount"] = sum(len(c["today"]) for c in p["customers"])
+                    log(f"{p['vxId']}: 超上下文, 剩 {p['msgCount']} 条重试一次")
+                    continue
+                raise
+        raise RuntimeError("unreachable")
+    except Exception as e:  # 一人失败不影响其他人
+        log(f"{p['vxId']}: 分析失败 {type(e).__name__}: {str(e)[:200]}")
+        return p, None, None, time.time() - t0
+
+
+def collect_planners(todo, img_root, ws, we, deadline):
+    if not todo:
+        return []
+    pending = {p["vxId"]: p for p in todo}
+    done = {}
+    # 每个进程独立请求；截止时终止仍在下载图片、等待模型或重试的进程。
+    with multiprocessing.get_context().Pool(min(4, len(todo))) as pool:
+        jobs = [(p, img_root, ws, we) for p in todo]
+        results = pool.imap_unordered(analyze_planner, jobs)
+        while pending:
+            try:
+                item = results.next(timeout=max(0, deadline - time.monotonic()))
+            except multiprocessing.TimeoutError:
+                break
+            vx = item[0]["vxId"]
+            done[vx] = item
+            del pending[vx]
+            log(f"{vx}: {'分析完成' if item[1] is not None else '分析失败'}，耗时 {item[3]:.0f}s")
+    for vx, p in pending.items():
+        log(f"{vx}: 到达回传截止时间，本次列为分析失败")
+        done[vx] = (p, None, None, 0)
+    return [done[p["vxId"]] for p in todo]
+
+
 def main():
     if MODE == "ping":
         ping()
@@ -657,6 +708,11 @@ def main():
     if not ok and not WINDOW_END and not FORCE:
         log(f"{report_day} {why}, 不出复盘(挪到节后第一个工作日一起出)")
         return
+    now = datetime.datetime.now(BJ)
+    budget = 47 * 60
+    if not WINDOW_END and now.hour == 12:
+        budget = min(budget, max(0, (now.replace(minute=50, second=0, microsecond=0) - now).total_seconds()))
+    deadline = time.monotonic() + budget
     days = window_days(report_day)
     exports = []
     for d in days:
@@ -693,35 +749,8 @@ def main():
             continue
         todo.append(p)
 
-    img_root = tempfile.mkdtemp(prefix="chatimg-")
-
-    def analyze(p):
-        t0 = time.time()
-        try:
-            img_dir, n_img = fetch_images(p, img_root)
-            p["imgCount"] = n_img
-            images = [os.path.join(img_dir, f"{i}.jpg") for i in range(1, n_img + 1)] or None
-            for attempt in (0, 1):
-                try:
-                    r, u = call_deepseek(SYSTEM_PROMPT, build_user_prompt(p, ws, we, n_img),
-                                         schema=PLANNER_SCHEMA, images=images)
-                    return p, r, u, time.time() - t0
-                except Exception as e:
-                    # 兜底: 万一整份超上下文, 再丢掉一半材料重试一次
-                    if attempt == 0 and p["customers"] and re.search(r"上下文|context|too long|maximum", str(e), re.I):
-                        trim_to_fit(p, 120_000)
-                        p["msgCount"] = sum(len(c["today"]) for c in p["customers"])
-                        log(f"{p['vxId']}: 超上下文, 剩 {p['msgCount']} 条重试一次")
-                        continue
-                    raise
-            raise RuntimeError("unreachable")
-        except Exception as e:  # 一人失败不影响其他人
-            log(f"{p['vxId']}: 分析失败 {type(e).__name__}: {str(e)[:200]}")
-            return p, None, None, time.time() - t0
-
-    # 每人一次调用互不依赖, 并行跑(串行时一人约 7 分钟, 4 人 23 分钟)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        done = list(pool.map(analyze, todo))
+    with tempfile.TemporaryDirectory(prefix="chatimg-") as img_root:
+        done = collect_planners(todo, img_root, ws, we, deadline)
 
     for p, r, u, secs in done:
         if r is None:

@@ -6,6 +6,8 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
+import multiprocessing
+import time
 import review
 
 
@@ -36,7 +38,7 @@ class ReviewRunTest(unittest.TestCase):
             stack.enter_context(patch.object(review, "merge_exports", return_value=copy.deepcopy(people)))
             stack.enter_context(patch.object(review, "drop_broadcast_only"))
             stack.enter_context(patch.object(review, "trim_to_fit"))
-            stack.enter_context(patch.object(review.tempfile, "mkdtemp", return_value="/unused"))
+            stack.enter_context(patch.object(review.multiprocessing, "get_context", return_value=multiprocessing.get_context("fork")))
             stack.enter_context(patch.object(review, "fetch_images", return_value=("/unused", 0)))
             stack.enter_context(patch.object(review, "build_user_prompt", side_effect=lambda p, *_: p["vxId"]))
             stack.enter_context(patch.object(review, "render_page", return_value="<p>测试</p>"))
@@ -51,6 +53,22 @@ class ReviewRunTest(unittest.TestCase):
                 code = e.code
             payload = json.loads(post.call_args.kwargs["data"]["payload"]) if post.called else None
             return code, payload, output.getvalue()
+
+    def test_deadline_keeps_fast_planner_when_first_planner_stalls(self):
+        def mock_request(_system, prompt, **kwargs):
+            if prompt == "slow":
+                time.sleep(30)
+            return {"push": "ok"}, {}
+
+        with patch.object(review.multiprocessing, "get_context", return_value=multiprocessing.get_context("fork")), \
+                patch.object(review, "fetch_images", return_value=("/unused", 0)), \
+                patch.object(review, "build_user_prompt", side_effect=lambda p, *_: p["vxId"]), \
+                patch.object(review, "call_deepseek", side_effect=mock_request):
+            start = time.monotonic()
+            rows = review.collect_planners([planner("slow"), planner("fast")], "/unused", "", "", start + 1)
+        self.assertIsNone(rows[0][1])
+        self.assertEqual({"push": "ok"}, rows[1][1])
+        self.assertLess(time.monotonic() - start, 10)
 
     def test_one_of_four_success_still_uploads_but_fails_run(self):
         code, payload, log = self.run_review([planner(v) for v in "abcd"], failures="bcd")
