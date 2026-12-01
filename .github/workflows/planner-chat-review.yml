@@ -46,7 +46,7 @@ concurrency:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 125
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -60,7 +60,7 @@ jobs:
 
       - name: Review
         id: first_review
-        timeout-minutes: 54
+        timeout-minutes: ${{ inputs.mode == 'resume' && 100 || 54 }}
         working-directory: scripts/chat-review
         env:
           # 2026-10-11 起走 DeepSeek API(和财经日报/选题池同一个 key, 按量付费)
@@ -76,7 +76,7 @@ jobs:
 
       - name: 按后台回执补发一次
         if: steps.first_review.outputs.resume_day != ''
-        timeout-minutes: 54
+        timeout-minutes: 100
         working-directory: scripts/chat-review
         env:
           MODE: resume

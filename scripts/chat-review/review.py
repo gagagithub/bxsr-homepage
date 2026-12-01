@@ -445,7 +445,7 @@ def call_deepseek(system, user, schema=None, images=None, tries=3):
             if schema:
                 body["response_format"] = {"type": "json_object"}
             resp = requests.post(DEEPSEEK_URL, headers={"Authorization": f"Bearer {DEEPSEEK_KEY}"},
-                                 json=body, timeout=2400)
+                                 json=body, timeout=(30, 4800 if MODE == "resume" else 2400))
             resp.raise_for_status()
             d = resp.json()
             choices = d.get("choices") if isinstance(d, dict) else None
@@ -731,7 +731,8 @@ def main():
         log(f"{report_day} {why}, 不出复盘(挪到节后第一个工作日一起出)")
         return
     now = datetime.datetime.now(BJ)
-    budget = 47 * 60
+    # 单独补发时给确实较慢的规划师更多时间，不影响首批的回传截止点。
+    budget = (90 if MODE == "resume" else 47) * 60
     if MODE != "resume" and not WINDOW_END and now.hour == 12:
         budget = min(budget, max(0, (now.replace(minute=50, second=0, microsecond=0) - now).total_seconds()))
     deadline = time.monotonic() + budget
