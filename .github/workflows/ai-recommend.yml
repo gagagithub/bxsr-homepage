@@ -5,13 +5,11 @@ name: AI推荐 - 每日 02:00 (DeepSeek 按客户画像挑人)
 # 流程: 生产 /aiRecommend/export(已脱敏: 无客户名, 手机/证件/卡号打码) → DeepSeek → /aiRecommend/upload 存库
 #       → 规划师在后台「AI推荐」看, 反馈(已联系/推错了+一句话)写回库, 下次导出时按反馈剔人。
 # 画像在生产服务器 D:/ai-recommend/persona.md, 不进本仓库。
-# 凌晨跑, GitHub schedule 排队延迟(常见 0.5~3 小时)不影响早上看。
+# 生产 Windows 的 AiRecommendDispatch 每天北京 02:00 触发。
 # ⛔本仓库 PUBLIC: 脚本只打印条数/耗时, 绝不打印聊天、画像或推荐内容, 也不传 artifact。
 # 手动: gh workflow run ai-recommend.yml            (ONLY 填规划师 user_id 逗号分隔可只跑部分人)
 
 on:
-  schedule:
-    - cron: '0 18 * * *'   # UTC 18:00 = 北京 02:00
   workflow_dispatch:
     inputs:
       mode:

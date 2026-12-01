@@ -19,7 +19,7 @@
 
 - 修改前查看 `git status --short`，保留既有报告和其他会话的 WIP；仅处理本次范围。
 - 2026-10-11 推荐、复盘已改用 DeepSeek API（代码模型名 `deepseek-flash`）；改动前看实际调用，不按旧 Claude 注释恢复依赖。
-- 调度涉及服务器 Windows 计划任务与 Actions：复盘记录为 12:00、财经日报为 16:00，均为服务器触发 `workflow_dispatch`；AI 推荐为北京 02:00 的 Actions schedule。实际是否运行需查运行记录，不额外添加重复定时。
+- 调度涉及服务器 Windows 计划任务与 Actions：复盘记录为 12:00、财经日报为 16:00，均为服务器触发 `workflow_dispatch`；2026-12-01 起，AI 推荐由 `AiRecommendDispatch` 每天北京 02:00、隔夜市场速递由 `MarketExpressDispatch` 07:30 触发，均走 `workflow_dispatch`。实际是否运行需查运行记录，不额外添加重复定时。
 - 2026-10-14 用户要求：财经日报生成或分发失败通过夏梅通知崔伟。`daily-morning-report.yml` 的独立失败告警 job 调用 `/creation/morningReportFail`（沿用日报令牌），仅通知 `CuiWei`，带失败环节和日志链接，不自动补跑。上传结果也检查草稿与朋友圈的 `fail:`；主后台与 workflow 已上线，夏梅端到端验证通过。手动 `test_alert=true` 只发送验证通知，跳过日报生成、建草稿及朋友圈下发。
 - 养老日报按用户要求暂停；选题池按编辑按钮触发、每日最多一次。没有新的明确要求，不恢复自动运行或手动补跑暂停流程。
 - 脚本可能计费、回传生产、推送企微、创建公众号草稿和 push 页面。阅读或改代码时不要直接执行流水线；验证优先用已有的隔离输入、mock 或明确的测试模式，确认测试模式确实不发送。

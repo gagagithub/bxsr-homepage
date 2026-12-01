@@ -53,7 +53,7 @@ dxy_now = gpick("美元指数")
 SINA_IDX = {"DJI":".DJI", "GSPC":".INX", "IXIC":".IXIC"}
 out["indices"] = {}
 for k, sym in SINA_IDX.items():
-    df = retry(f"index_us_stock_sina {sym}", lambda s=sym: ak.index_us_stock_sina(symbol=s))
+    df = retry(f"index_us_daily_sina {sym}", lambda s=sym: ak.index_us_daily_sina(symbol=s))
     cur, day = idx_now[k]
     ytd = None
     if df is not None and len(df):
@@ -70,7 +70,7 @@ for k, sym in SINA_IDX.items():
 # 东财 index_global_spot_em 不含 A 股, 且东财在部分网络下会拒连, 新浪这两个接口稳定。
 # ⚠只新增 out["cn_indices"], 不动 out["indices"], market-express 那条老管线不受影响。
 CN_IDX = {"SH": ("sh000001", "上证指数"), "SZ": ("sz399001", "深证成指"), "CYB": ("sz399006", "创业板指")}
-cn_spot = retry("stock_zh_index_spot_sina", lambda: ak.stock_zh_index_spot_sina())
+cn_spot = retry("index_zh_spot_sina", lambda: ak.index_zh_spot_sina())
 out["cn_indices"] = {}
 for k, (sym, nm) in CN_IDX.items():
     cur = day = ytd = None
@@ -78,7 +78,7 @@ for k, (sym, nm) in CN_IDX.items():
         r = cn_spot[cn_spot["代码"] == sym]
         if len(r):
             cur = float(r["最新价"].iloc[0]); day = float(r["涨跌幅"].iloc[0])
-    h = retry(f"stock_zh_index_daily {sym}", lambda s=sym: ak.stock_zh_index_daily(symbol=s), tries=2)
+    h = retry(f"index_zh_daily_sina {sym}", lambda s=sym: ak.index_zh_daily_sina(symbol=s), tries=2)
     if h is not None and len(h):
         pairs = [(str(d)[:10], float(c)) for d, c in zip(h["date"], h["close"]) if c == c and c is not None]
         if pairs:
@@ -111,14 +111,16 @@ else:
 print(f"A股时点标签: {out['cn_asof']}")
 
 # ---- 3. 中美国债收益率(含中国10年) ----
-bd = retry("bond_zh_us_rate", lambda: ak.bond_zh_us_rate())
-out["yields"] = {}
+bd = retry("bond_zh_us_yield_em", lambda: ak.bond_zh_us_yield_em())
+out["yields"] = {key: {"level": None, "bp": None} for key in ("Y1", "Y10", "Y30")}
 out["cn_bond"] = {}
 if bd is not None and len(bd) >= 2:
     last, prev = bd.iloc[-1], bd.iloc[-2]
     def yld(col):
-        try: return float(last[col]), (float(last[col]) - float(prev[col]))*100
-        except: return None, None
+        values = pd.to_numeric(bd[col], errors="coerce").dropna() if col in bd else []
+        if len(values) < 2:
+            return None, None
+        return float(values.iloc[-1]), float(values.iloc[-1] - values.iloc[-2]) * 100
     for key, col in {"Y1":"美国国债收益率2年","Y10":"美国国债收益率10年","Y30":"美国国债收益率30年"}.items():
         lv, bp = yld(col); out["yields"][key] = dict(level=lv, bp=bp)
     cn10_lv, cn10_bp = yld("中国国债收益率10年")
@@ -128,10 +130,12 @@ if bd is not None and len(bd) >= 2:
     print(f"中国国债10年: {cn10_lv} ({cn10_bp:+.2f}bp)" if cn10_lv else "中国国债: NA")
 
 # ---- 4. LPR ----
-lpr = retry("macro_china_lpr", lambda: ak.macro_china_lpr())
+lpr = retry("interest_rate_lpr_em", lambda: ak.interest_rate_lpr_em())
 out["lpr"] = {}
+if lpr is not None:
+    lpr = lpr.rename(columns={"1年期LPR": "LPR1Y", "5年期以上LPR": "LPR5Y", "日期": "TRADE_DATE"}).dropna(subset=["LPR1Y", "LPR5Y"])
 if lpr is not None and len(lpr):
-    r = lpr.dropna(subset=["LPR1Y"]).iloc[-1]
+    r = lpr.iloc[-1]
     out["lpr"] = dict(y1=float(r["LPR1Y"]), y5=float(r["LPR5Y"]), date=str(r["TRADE_DATE"])[:10])
     print(f"LPR: {out['lpr']}")
 
@@ -139,20 +143,18 @@ if lpr is not None and len(lpr):
 M7 = ["AAPL","AMZN","MSFT","GOOGL","NVDA","TSLA","META"]
 out["mag7"] = {}
 for tk in M7:
-    df = retry(f"stock_us_daily {tk}", lambda t=tk: ak.stock_us_daily(symbol=t), tries=2)
-    if df is None and tk == "GOOGL":
-        df = retry("stock_us_daily GOOG", lambda: ak.stock_us_daily(symbol="GOOG"), tries=2)
+    df = retry(f"stock_us_hist_sina {tk}", lambda t=tk: ak.stock_us_hist_sina(symbol=t), tries=2)
     m = series_metrics(df["date"], df["close"]) if df is not None and len(df) else None
     out["mag7"][tk] = dict(cur=m["cur"], day_pct=m["day_pct"], ytd_pct=m["ytd_pct"]) if m else None
     print(f"Mag7 {tk}: {'%.2f%% / YTD %.2f%%' % (m['day_pct'], m['ytd_pct']) if m else 'NA'}")
 
 # ---- 6. 油/金 (USD计价, 新浪外盘期货 CL=NYMEX原油 / GC=COMEX黄金; YTD=年初首日收盘) ----
 #    旧 futures_global_spot_em 的"原油/黄金当月连续"是东京盘日元计价(被价格区间挡掉→None→"服务器接入");
-#    新浪外盘 futures_foreign_commodity_realtime 才是美元计价, 内地+海外runner 均实测可达。
+#    新浪外盘 futures_foreign_realtime_sina 才是美元计价, 内地+海外runner 均实测可达。
 out["commodities"] = {}
 def foreign_cmdty(sym, lo, hi):
     """sym=CL(NYMEX原油)/GC(COMEX黄金)。返回 (cur, day_pct, ytd_pct, name)。"""
-    rt = retry(f"foreign_rt_{sym}", lambda: ak.futures_foreign_commodity_realtime(symbol=sym))
+    rt = retry(f"foreign_rt_{sym}", lambda: ak.futures_foreign_realtime_sina(symbol=sym))
     if rt is None or len(rt) == 0:
         return None, None, None, None
     row = rt.iloc[0]
@@ -166,7 +168,7 @@ def foreign_cmdty(sym, lo, hi):
     except Exception: day = None
     name = str(row["名称"])
     ytd = None
-    h = retry(f"foreign_hist_{sym}", lambda: ak.futures_foreign_hist(symbol=sym))
+    h = retry(f"foreign_hist_{sym}", lambda: ak.futures_foreign_hist_sina(symbol=sym))
     if h is not None and len(h) > 0:
         try:
             h = h.copy(); h["date"] = pd.to_datetime(h["date"])
@@ -184,18 +186,20 @@ print(f"油: {wti}  金: {gold}")
 # ---- 7. 人民币(中行牌价, USD/CNY) + 美元指数 ----
 _today = datetime.now().strftime("%Y%m%d")
 _start = (datetime.now() - timedelta(days=20)).strftime("%Y%m%d")
-boc = retry("currency_boc_sina", lambda: ak.currency_boc_sina(symbol="美元", start_date=_start, end_date=_today))
+boc = retry("fx_boc_rate_sina", lambda: ak.fx_boc_rate_sina(symbol="美元", start_date=_start, end_date=_today))
 out["forex"] = {}
 cny = None
+if boc is not None:
+    boc = boc.dropna(subset=["中行汇买价"])
 if boc is not None and len(boc):
-    r = boc.dropna(subset=["中行汇买价"]).iloc[-1]
+    r = boc.iloc[-1]
     cny = float(r["中行汇买价"]) / 100.0  # 牌价以"百"计, 取最新一日中行汇买价
-out["forex"]["CNH"] = dict(cur=cny, day_pct=0.0)  # 中行价无现成日涨跌, 置0(展示为"较前日")
+out["forex"]["CNH"] = dict(cur=cny, day_pct=None)
 out["forex"]["DXY"] = dict(cur=dxy_now[0], day_pct=dxy_now[1])
 print(f"人民币(中行): {cny}  美元指数: {dxy_now}")
 
 # ---- 8. 内地实时新闻(新浪全球财经) ----
-news = retry("stock_info_global_sina", lambda: ak.stock_info_global_sina())
+news = retry("stock_news_global_sina", lambda: ak.stock_news_global_sina())
 out["cn_news_raw"] = []
 if news is not None and len(news):
     for _, r in news.head(20).iterrows():

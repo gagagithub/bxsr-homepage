@@ -15,7 +15,7 @@ def get_key():
 D = json.load(open(f"{BASE}/data.json"))
 
 def r(v, n=2):          return None if v is None else round(v, n)   # None安全
-def f(d, k="day_pct"):  return r(d.get(k), 2)
+def f(d, k="day_pct"):  return r((d or {}).get(k), 2)
 fx = D["forex"]
 snap = {
     "指数": {kk: {"点": r(D["indices"][kk]["cur"], 2), "日涨跌%": f(D["indices"][kk]),
