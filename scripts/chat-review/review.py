@@ -26,6 +26,7 @@ import html
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -171,32 +172,66 @@ def fetch_images(p, root):
     cand = [m for c in p["customers"] for m in c["today"] if m.get("img")]
     cand += [m for c in p["customers"] for m in c.get("history", [])[-4:] if m.get("img")]
     n, tot = 0, 0
-    for m in cand:
-        if n >= MAX_IMAGES:
-            break
-        try:
-            r = requests.get(f"{BASE_URL}/chatReview/media", params={"token": TOKEN, "id": m["img"]}, timeout=60)
-            if r.status_code != 200 or not r.content:
-                continue
-            n += 1
-            fn = os.path.join(d, f"{n}.jpg")
-            try:
-                from io import BytesIO
-                from PIL import Image
-                im = Image.open(BytesIO(r.content)).convert("RGB")
-                if tot > 8_000_000:
-                    im.thumbnail((1000, 1000))
-                    im.save(fn, "JPEG", quality=72)
-                else:
-                    im.thumbnail((IMG_MAX_SIDE, IMG_MAX_SIDE))
-                    im.save(fn, "JPEG", quality=82)
-            except Exception:
-                with open(fn, "wb") as f:
-                    f.write(r.content)
-            tot += os.path.getsize(fn)
-            m["text"] = f"[图片#{n}]"
-        except Exception as e:
-            log(f"{p['vxId']}: 取图失败 {type(e).__name__}")
+    refs = {}
+    for message in cand:
+        refs.setdefault(message["img"], []).append(message)
+    deadline = time.monotonic() + 360
+    log(f"{p['vxId']}: 开始准备图片，候选 {len(refs)} 张")
+
+    def alarm_timeout(*_):
+        raise TimeoutError("图片处理超时")
+
+    # 每位规划师在独立进程中运行。硬时限也覆盖持续缓慢传输或解码的单张原图。
+    timer = hasattr(signal, "setitimer")
+    previous_handler = signal.signal(signal.SIGALRM, alarm_timeout) if timer else None
+    try:
+        with requests.Session() as session:
+            for img_id, messages in refs.items():
+                remaining = deadline - time.monotonic()
+                if n >= MAX_IMAGES or remaining <= 0:
+                    break
+                limit = min(30, remaining)
+                end = time.monotonic() + limit
+                try:
+                    if timer:
+                        signal.setitimer(signal.ITIMER_REAL, limit)
+                    with session.get(f"{BASE_URL}/chatReview/media", params={"token": TOKEN, "id": img_id},
+                                     timeout=(5, 10), stream=True) as response:
+                        if response.status_code != 200:
+                            continue
+                        raw = bytearray()
+                        for chunk in response.iter_content(64 * 1024):
+                            if time.monotonic() >= end:
+                                raise TimeoutError("下载图片超时")
+                            if len(raw) + len(chunk) > 16 * 1024 * 1024:
+                                raise ValueError("原图过大")
+                            raw.extend(chunk)
+                    if not raw:
+                        continue
+                    from io import BytesIO
+                    from PIL import Image
+                    fn = os.path.join(d, f"{n + 1}.jpg")
+                    side = 1000 if tot > 8_000_000 else IMG_MAX_SIDE
+                    with Image.open(BytesIO(raw)) as im:
+                        im.draft("RGB", (side, side))
+                        if im.width * im.height > 50_000_000:
+                            raise ValueError("原图像素过多")
+                        im.thumbnail((side, side))
+                        im.convert("RGB").save(fn, "JPEG", quality=72 if side == 1000 else 82)
+                    size = os.path.getsize(fn)
+                except Exception as err:
+                    log(f"{p['vxId']}: 跳过未能读取的图片 {type(err).__name__}")
+                    continue
+                finally:
+                    if timer:
+                        signal.setitimer(signal.ITIMER_REAL, 0)
+                n += 1
+                tot += size
+                for message in messages:
+                    message["text"] = f"[图片#{n}]"
+    finally:
+        if timer:
+            signal.signal(signal.SIGALRM, previous_handler)
     return d, n
 
 
@@ -633,7 +668,7 @@ def render_page(p, r, window_start, window_end):
             out.append(f"<tr><td>{who(x['c'])}</td><td>{esc(x['status'])}</td>"
                        f"<td><span class='tag t-{lv}'>{lv}</span></td></tr>")
         out.append("</table>")
-    out.append("<div class='foot'>AI 看了文字聊天、存下来的图片和你填的跟进记录；语音、文件和通话内容看不到。这份复盘只发给你本人。</div>")
+    out.append(f"<div class='foot'>本次复盘使用文字聊天、成功读取的 {p.get('imgCount', 0)} 张图片和你填写的跟进记录。未编号图片、语音、文件和通话内容不可见。这份复盘只发给你本人。</div>")
     out.append("</div></body></html>")
     return "".join(out)
 

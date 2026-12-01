@@ -4,7 +4,7 @@ import copy
 import io
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import multiprocessing
 import time
@@ -105,6 +105,30 @@ class ReviewRunTest(unittest.TestCase):
         with patch.object(review, "MODE", "ping"), patch.object(review, "ping") as ping:
             review.main()
             ping.assert_called_once_with()
+
+
+class ImageBudgetTest(unittest.TestCase):
+    def test_stalled_image_does_not_hide_later_image_or_label_missing_evidence(self):
+        from PIL import Image
+        import tempfile
+        from pathlib import Path
+        image = io.BytesIO()
+        Image.new("RGB", (16, 12)).save(image, "PNG")
+        good = MagicMock()
+        good.__enter__.return_value = good
+        good.status_code = 200
+        good.iter_content.return_value = [image.getvalue()]
+        messages = [{"img": id_, "text": "[图片]"} for id_ in (11, 12, 12)]
+        person = {"vxId": "tester", "customers": [{"today": messages}]}
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.get.side_effect = [TimeoutError(), good]
+        with tempfile.TemporaryDirectory() as root, patch.object(review.requests, "Session", return_value=session):
+            directory, count = review.fetch_images(person, root)
+            self.assertEqual(1, count)
+            self.assertTrue((Path(directory) / "1.jpg").is_file())
+        self.assertEqual(["[图片]", "[图片#1]", "[图片#1]"], [m["text"] for m in messages])
+        self.assertEqual(2, session.get.call_count)
 
 
 class ResumeTest(unittest.TestCase):
